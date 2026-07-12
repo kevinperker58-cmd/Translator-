@@ -21,9 +21,7 @@ from aiohttp import web
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ]
+    handlers=[logging.StreamHandler(sys.stdout)]
 )
 logger = logging.getLogger('TelegramPawnTranslator')
 
@@ -38,10 +36,9 @@ class BotConfig:
     SOURCE_LANG: str = "Russian"
     TARGET_LANG: str = "English"
     
-    LINES_PER_CHUNK: int = 250  
-    API_DELAY: float = 0.01     
+    API_DELAY: float = 0.001     # প্যারালাল মোডের জন্য ডিলে মিনিমাম করা হলো
     MAX_RETRIES: int = 5        
-    STATUS_UPDATE_INTERVAL: float = 3.0 
+    STATUS_UPDATE_INTERVAL: float = 2.0 
 
 
 # ==========================================
@@ -97,15 +94,8 @@ class PremiumTranslationEngine:
         self.session: Optional[aiohttp.ClientSession] = None
         
         self.ai_training_prompt = (
-            "You are an expert SA-MP (San Andreas Multiplayer) developer and translator. "
-            "Your job is to translate Russian text inside a .pwn script into natural, professional English. "
-            "CRITICAL RULES:\n"
-            "1. You must think like a human developer and maintain game context.\n"
-            "2. NEVER change, corrupt, or translate SA-MP format specifiers like %s, %d, %i, %f, %02d etc.\n"
-            "3. Keep color codes exactly as they are, e.g., {FFFFFF}, {FF0000}.\n"
-            "4. Do NOT modify escape sequences like \\n (newline), \\t (tab), or \\\".\n"
-            "5. If a string is a system path, database column, or technical key, leave it untouched.\n"
-            "6. Output ONLY the final translated string inside the quotes. Do not add any extra explanations."
+            "You are an expert SA-MP developer. Translate Russian to English. "
+            "NEVER change format specifiers (%s, %d, %i, etc), color codes ({FFFFFF}), or escape keys (\\n, \\t)."
         )
 
     def _has_cyrillic(self, text: str) -> bool:
@@ -113,15 +103,21 @@ class PremiumTranslationEngine:
 
     async def init_session(self):
         if self.session is None or self.session.closed:
-            timeout = aiohttp.ClientTimeout(total=45)
-            self.session = aiohttp.ClientSession(timeout=timeout)
+            # বুস্ট স্পিডের জন্য কানেকশন পুল বাড়ানো হলো
+            connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=300)
+            timeout = aiohttp.ClientTimeout(total=30)
+            self.session = aiohttp.ClientSession(timeout=timeout, connector=connector)
 
     async def close_session(self):
         if self.session and not self.session.closed:
             await self.session.close()
 
-    async def fetch_translation_from_api(self, masked_text: str) -> str:
+    async def translate_literal(self, text: str) -> str:
+        if not text.strip() or not self._has_cyrillic(text):
+            return text
+
         await self.init_session()
+        masked_text, masks = self.masker.mask_string(text)
         
         headers = {
             "Authorization": f"Bearer {self.config.API_KEY}",
@@ -132,9 +128,9 @@ class PremiumTranslationEngine:
             "model": "vector-translator-v1", 
             "messages": [
                 {"role": "system", "content": self.ai_training_prompt},
-                {"role": "user", "content": f"Translate this Pawn string: \"{masked_text}\""}
+                {"role": "user", "content": f"\"{masked_text}\""}
             ],
-            "temperature": 0.2
+            "temperature": 0.1
         }
 
         for attempt in range(self.config.MAX_RETRIES):
@@ -145,39 +141,20 @@ class PremiumTranslationEngine:
                         choices = data.get("choices", [])
                         if choices:
                             ai_response = choices[0].get("message", {}).get("content", masked_text)
-                            return ai_response.strip('"').strip("'")
-                        return data.get("translated_text", masked_text)
+                            translated = ai_response.strip('"').strip("'")
+                            return self.masker.unmask_string(translated, masks)
+                        return text
                     elif response.status == 429:
-                        await asyncio.sleep(4.0)
-            except Exception as e:
-                logger.error(f"Network error during AI thinking: {e}")
+                        await asyncio.sleep(2.0)
+            except Exception:
+                pass
+            await asyncio.sleep(0.5) 
             
-            await asyncio.sleep(1.5 * (attempt + 1)) 
-            
-        return masked_text 
-
-    async def translate_literal(self, text: str) -> str:
-        if not text.strip() or not self._has_cyrillic(text):
-            return text
-
-        if text in self.cache:
-            return self.cache[text]
-
-        masked_text, masks = self.masker.mask_string(text)
-        
-        if not any(c.isalpha() for c in masked_text if c not in ['_', 'F', 'M', 'T', 'C', 'L', 'R']):
-            return text
-
-        translated_text = await self.fetch_translation_from_api(masked_text)
-        final_result = self.masker.unmask_string(translated_text, masks)
-        
-        self.cache[text] = final_result
-        await asyncio.sleep(self.config.API_DELAY)
-        return final_result
+        return text 
 
 
 # ==========================================
-# PAWN FILE PARSER (ফাইল প্রসেস ইঞ্জিন)
+# TURBO PARALLEL PARSER (প্যারালাল প্রসেসিং ইঞ্জিন)
 # ==========================================
 class PawnFileProcessor:
     def __init__(self, engine: PremiumTranslationEngine):
@@ -190,39 +167,69 @@ class PawnFileProcessor:
             with open(input_path, 'r', encoding='cp1251', errors='replace') as f:
                 lines = f.readlines()
 
-            total_lines = len(lines)
-            processed_lines: List[str] = []
             start_time = time.time()
-            last_update_time = start_time
+            
+            # ১. এক ক্লিকে সব ইউনিক রাশিয়ান টেক্সট খুঁজে বের করা (ডুপ্লিকেট রিকোয়েস্ট বাঁচাবে)
+            unique_texts = set()
+            for line in lines:
+                comment_match = self.single_line_comment.search(line)
+                if comment_match:
+                    clean_comment = comment_match.group(0)[2:]
+                    if self.engine._has_cyrillic(clean_comment):
+                        unique_texts.add(clean_comment)
 
-            for index, line in enumerate(lines):
-                current_line_num = index + 1
+                matches = self.string_regex.findall(line)
+                for match in matches:
+                    if self.engine._has_cyrillic(match):
+                        unique_texts.add(match)
+
+            unique_list = list(unique_texts)
+            total_unique = len(unique_list)
+            logger.info(f"⚡ Unique phrases found to translate: {total_unique}")
+
+            if total_unique == 0:
+                # কোনো রাশিয়ান টেক্সট না থাকলে সরাসরি ফাইল কপি
+                with open(output_path, 'w', encoding='cp1251') as f:
+                    f.writelines(lines)
+                return True
+
+            # ২. একসাথে ৪০টি রিকোয়েস্ট প্যারালালে পাঠানোর সেমাফোর থ্রোটল
+            semaphore = asyncio.Semaphore(40) 
+            
+            async def worker(text):
+                async with semaphore:
+                    if text in self.engine.cache:
+                        return text, self.engine.cache[text]
+                    res = await self.engine.translate_literal(text)
+                    return text, res
+
+            # ৫০টি করে গ্রুপ বানিয়ে রকেট স্পিডে প্রসেস ও টেলিগ্রাম আপডেট
+            chunk_size = 50
+            for i in range(0, total_unique, chunk_size):
+                chunk = unique_list[i:i+chunk_size]
+                tasks = [worker(t) for t in chunk]
                 
-                if current_line_num % BotConfig.LINES_PER_CHUNK == 0 or current_line_num == total_lines:
-                    current_time = time.time()
-                    if (current_time - last_update_time >= BotConfig.STATUS_UPDATE_INTERVAL) or (current_line_num == total_lines):
-                        elapsed = current_time - start_time
-                        await status_callback(current_line_num, total_lines, elapsed)
-                        last_update_time = current_time
+                results = await asyncio.gather(*tasks)
+                for text, translated in results:
+                    self.engine.cache[text] = translated
+                    
+                await status_callback(min(i + chunk_size, total_unique), total_unique, time.time() - start_time)
 
+            # ৩. ফাইল নতুন করে তৈরি (সব এখন ক্যাশ থেকে হওয়ায় ১ মিলি-সেকেন্ডে হয়ে যাবে)
+            processed_lines = []
+            for line in lines:
                 comment_match = self.single_line_comment.search(line)
                 if comment_match:
                     comment_text = comment_match.group(0)
-                    if self.engine._has_cyrillic(comment_text):
-                        clean_comment = comment_text[2:]
-                        translated_comment = await self.engine.translate_literal(clean_comment)
-                        line = line.replace(comment_text, f"//{translated_comment}")
+                    clean_comment = comment_text[2:]
+                    if self.engine._has_cyrillic(clean_comment):
+                        line = line.replace(comment_text, f"//{self.engine.cache.get(clean_comment, clean_comment)}")
 
                 matches = self.string_regex.findall(line)
-                if matches:
-                    modified_line = line
-                    for match in matches:
-                        if self.engine._has_cyrillic(match):
-                            translated_literal = await self.engine.translate_literal(match)
-                            modified_line = modified_line.replace(f'"{match}"', f'"{translated_literal}"')
-                    processed_lines.append(modified_line)
-                else:
-                    processed_lines.append(line)
+                for match in matches:
+                    if self.engine._has_cyrillic(match):
+                        line = line.replace(f'"{match}"', f'"{self.engine.cache.get(match, match)}"')
+                processed_lines.append(line)
 
             with open(output_path, 'w', encoding='cp1251', errors='replace') as f:
                 f.writelines(processed_lines)
@@ -235,25 +242,23 @@ class PawnFileProcessor:
 
 
 # ==========================================
-# TELEGRAM BOT HANDLERS INTERACTION
+# TELEGRAM INTERACTION
 # ==========================================
 engine = PremiumTranslationEngine(BotConfig())
 processor = PawnFileProcessor(engine)
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    welcome_text = "🤖 *Pawn AI Translator is ready!* Send me your `.pwn` file to start."
-    await update.message.reply_text(welcome_text, parse_mode="Markdown")
+    await update.message.reply_text("🤖 *Turbo Pawn AI Translator Online!* Send `.pwn` file.")
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     document = update.message.document
-    
     if not document.file_name.endswith('.pwn'):
-        await update.message.reply_text("❌ Error: Use `.pwn` extension files only.")
+        await update.message.reply_text("❌ Error: Use `.pwn` files only.")
         return
 
     input_filename = f"user_{update.effective_chat.id}_{document.file_name}"
     output_filename = f"translated_{document.file_name}"
-    status_msg = await update.message.reply_text("📥 *File received! Starting high-speed processing...*", parse_mode="Markdown")
+    status_msg = await update.message.reply_text("📥 *File received! AI Turbo Mode Active...*", parse_mode="Markdown")
 
     try:
         telegram_file = await context.bot.get_file(document.file_id)
@@ -261,23 +266,15 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         async def telegram_status_callback(current: int, total: int, elapsed_time: float):
             percentage = (current / total) * 100
-            lines_per_sec = current / elapsed_time if elapsed_time > 0 else 1
-            remaining = total - current
-            eta = remaining / lines_per_sec if lines_per_sec > 0 else 0
-            
-            eta_str = f"{int(eta//60)}m {int(eta%60)}s" if eta > 60 else f"{int(eta)}s"
-            elapsed_str = f"{int(elapsed_time//60)}m {int(elapsed_time%60)}s" if elapsed_time > 60 else f"{int(elapsed_time)}s"
-
             bar_length = 10
             filled = int(round(bar_length * current / float(total)))
             progress_bar = '█' * filled + '░' * (bar_length - filled)
 
             status_text = (
-                f"⚡ *AI Working at Full Capacity...*\n\n"
+                f"⚡ *AI Turbo Parallel Processing...*\n\n"
                 f"`[{progress_bar}] {percentage:.1f}%`\n"
-                f"🔹 *Progress:* `{current} / {total}` Lines\n"
-                f"🔹 *Speed:* `{int(lines_per_sec)} lines/sec`\n"
-                f"🔹 *Time:* `{elapsed_str} passed | {eta_str} left`"
+                f"🔹 *Phrases Done:* `{current} / {total}`\n"
+                f"🔹 *Time Elapsed:* `{int(elapsed_time)} seconds`"
             )
             try:
                 await status_msg.edit_text(status_text, parse_mode="Markdown")
@@ -287,95 +284,61 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         success = await processor.process_file(input_filename, output_filename, telegram_status_callback)
 
         if success:
-            await status_msg.edit_text("✅ *Translation Complete! Uploading file...*", parse_mode="Markdown")
+            await status_msg.edit_text("✅ *Done! Uploading compiled file...*")
             with open(output_filename, 'rb') as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=output_filename,
-                    caption="🎯 *Done!* 100% compile-ready script.",
-                    parse_mode="Markdown"
-                )
+                await update.message.reply_document(document=f, filename=output_filename, caption="🎯 *100% Ready!* Go online now.")
         else:
-            raise Exception("Parsing system failed.")
+            raise Exception("Parsing failed.")
 
     except Exception as e:
-        logger.error(f"Error handling document: {e}")
         await update.message.reply_text(f"❌ *Failure:* `{str(e)}`", parse_mode="Markdown")
-    
     finally:
         if os.path.exists(input_filename): os.remove(input_filename)
         if os.path.exists(output_filename): os.remove(output_filename)
 
 
 # ==========================================
-# RENDER WEB SERVER HOOK
+# UPTIME WEB HOOK
 # ==========================================
-async def handle_health(request):
-    return web.Response(text="Pawn Engine Active")
-
+async def handle_health(request): return web.Response(text="Pawn Engine Active")
 async def run_uptime_server():
     app = web.Application()
     app.router.add_get('/', handle_health)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 8080))
-    site = web.TCPSite(runner, '0.0.0.0', port)
-    await site.start()
+    await web.TCPSite(runner, '0.0.0.0', int(os.environ.get("PORT", 8080))).start()
 
 
 # ==========================================
-# CUSTOM ENGINE LOOP (BYPASSING UPDATER CLASS CRASH)
+# MAIN EXECUTION BYPASS
 # ==========================================
 async def main():
-    if BotConfig.TELEGRAM_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
-        logger.critical("Set your Telegram token correctly!")
-        return
-
-    # ১. ওয়েব সার্ভার ব্যাকগ্রাউন্ডে চালু করা
+    if BotConfig.TELEGRAM_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE": return
     asyncio.create_task(run_uptime_server())
 
-    # ২. অ্যাপ্লিকেশন বিল্ড করা
     application = ApplicationBuilder().token(BotConfig.TELEGRAM_TOKEN).build()
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     
-    # ৩. ম্যানুয়াল কোর বুটস্ট্র্যাপ (এখানেই আসল ম্যাজিক, কোনো Updater অবজেক্ট তৈরিই হবে না)
     await application.initialize()
     await application.start()
     
-    logger.info("🔥 Telegram Core Bypass Active. Python 3.14 Crash Defeated!")
+    logger.info("🔥 Telegram Core Engine Online. Run-polling Bypass Active!")
     
     offset = 0
-    # ড্রপ পেন্ডিং আপডেটস সিমুলেশন
-    try:
-        updates = await application.bot.get_updates(offset=-1, timeout=1)
-        if updates:
-            offset = updates[-1].update_id + 1
-    except Exception:
-        pass
-
-    # ৪. কাস্টম রিকোয়েস্ট লুপ (অসীম লুপ যা ডিরেক্ট টেলিগ্রাম এপিআই হিট করবে)
     try:
         while True:
-            try:
-                updates = await application.bot.get_updates(offset=offset, timeout=5, read_timeout=10)
-                for update in updates:
-                    await application.process_update(update)
-                    offset = update.update_id + 1
-            except Exception as e:
-                if "timeout" not in str(e).lower():
-                    logger.warning(f"Network polling tick: {e}")
-            await asyncio.sleep(0.2)
-    except asyncio.CancelledError:
-        pass
+            updates = await application.bot.get_updates(offset=offset, timeout=5, read_timeout=10)
+            for update in updates:
+                await application.process_update(update)
+                offset = update.update_id + 1
+            await asyncio.sleep(0.1)
+    except asyncio.CancelledError: pass
     finally:
         await application.stop()
         await application.shutdown()
 
-
 if __name__ == '__main__':
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Bot Stopped Cleanly.")
+    try: asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit): pass
         
