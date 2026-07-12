@@ -7,11 +7,12 @@ import logging
 from typing import Dict, List, Tuple, Optional
 
 # Telegram Libraries
-from telegram import Update, Document
+from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 from telegram.error import TelegramError
 
-# Web Server for Render Uptime
+# HTTP Client & Web Server for Render Uptime
+import aiohttp
 from aiohttp import web
 
 # ==========================================
@@ -31,7 +32,7 @@ logger = logging.getLogger('TelegramPawnTranslator')
 # CONFIGURATION & CONSTANTS
 # ==========================================
 class BotConfig:
-    # টোকেনগুলো তোমরা রেন্ডারের Environment Variables (Env) এ সেট করবে, এখানে ব্যাকআপ দেওয়া হলো
+    # টোকেনগুলো রেন্ডারের Environment Variables (Env) এ সেট করলে অটো পেয়ে যাবে, না হলে এখানে দিতে পারো
     TELEGRAM_TOKEN: str = os.environ.get("TELEGRAM_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN_HERE")
     API_KEY: str = os.environ.get("VECTOR_API_KEY", "YOUR_UNLIMITED_API_KEY_HERE")
     API_URL: str = os.environ.get("VECTOR_API_URL", "https://api.your-vector-engine.com/v1/translate")
@@ -40,7 +41,7 @@ class BotConfig:
     TARGET_LANG: str = "English"
     
     LINES_PER_CHUNK: int = 250  
-    API_DELAY: float = 0.01     # হাই স্পিড আনলিমিটেড ট্রান্সলেশন
+    API_DELAY: float = 0.01     # হাই স্পিড আনলিমিটেড ট্রান্সলেশন ডিলে
     MAX_RETRIES: int = 5        
     STATUS_UPDATE_INTERVAL: float = 3.0 # টেলিগ্রাম ব্লক এড়াতে প্রতি ৩ সেকেন্ড পর পর চ্যাটে আপডেট দেবে
 
@@ -51,7 +52,7 @@ class BotConfig:
 class PawnMasker:
     """
     Pawn স্ক্রিপ্টের ফরম্যাট স্পেসিফায়ার এবং কালার কোড প্রটেক্ট করার ক্লাস।
-    এটি নিশ্চিত করে যে %d, %s বা {FFFFFF} এর মতো ডাটা অনুবাদে নষ্ট হবে না।
+    এটি নিশ্চিত করে যে %d, %s বা {FFFFFF} এর মতো ডাটা অনুবাদে নষ্ট বা ডিলিট হবে না।
     """
     def __init__(self):
         self.color_pattern = re.compile(r'\{[a-fA-F0-9]{6}\}')
@@ -227,7 +228,7 @@ class PawnFileProcessor:
                         translated_comment = await self.engine.translate_literal(clean_comment)
                         line = line.replace(comment_text, f"//{translated_comment}")
 
-                # ২. কোটেশন টেক্সট ট্রান্সлеশন
+                # ২. কোটেশন টেক্সট ট্রান্সলেশন
                 matches = self.string_regex.findall(line)
                 if matches:
                     modified_line = line
@@ -239,7 +240,7 @@ class PawnFileProcessor:
                 else:
                     processed_lines.append(line)
 
-            # ফাইলে রাইট করার সময়ও cp1251 রাখা হলো যাতে SA-MP কম্পাইলার পড়তে পারে
+            # ফাইলে রাইট করার সময়ও cp1251 রাখা হলো যাতে SA-MP কম্পাইলার রিড করতে পারে
             with open(output_path, 'w', encoding='cp1251', errors='replace') as f:
                 f.writelines(processed_lines)
                 
@@ -259,12 +260,12 @@ processor = PawnFileProcessor(engine)
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/start কমান্ড হ্যান্ডলার"""
     welcome_text = (
-        "🤖 *Welcome to Professional Pawn (.pwn) AI Translator!*\\n\\n"
-        "This bot uses an advanced Vector AI Engine to translate Russian scripts into English "
-        "without causing *any compile errors* or losing code integrity.\\n\\n"
-        "👉 *How to use:* Simply send me your `.pwn` file as a document\\."
+        "🤖 *Welcome to Professional Pawn (.pwn) AI Translator!*\n\n"
+        "This bot uses your custom Vector AI Engine to translate Russian scripts into English "
+        "without causing *any compile errors* or losing code integrity.\n\n"
+        "👉 *How to use:* Simply send me your `.pwn` file as a document."
     )
-    await update.message.reply_text(welcome_text, parse_mode="MarkdownV2")
+    await update.message.reply_text(welcome_text, parse_mode="Markdown")
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """ফাইল রিসিভ এবং প্রসেস করার কোর মেথড"""
@@ -318,7 +319,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if success:
             await status_msg.edit_text("✅ *Translation Completed! Uploading file...*", parse_mode="Markdown")
             # ফাইল রেডি করে ইউজারকে ব্যাক পাঠানো
-            with open(output_path:=output_filename, 'rb') as f:
+            with open(output_filename, 'rb') as f:
                 await update.message.reply_document(
                     document=f,
                     filename=output_filename,
@@ -353,7 +354,6 @@ async def run_uptime_server():
     runner = web.AppRunner(app)
     await runner.setup()
     
-    # রেন্ডার তার নিজের ইচ্ছেমতো $PORT এনভায়রনমেন্ট ভ্যারিয়েবল পুশ করে, ওটা ক্যাচ করতে হবে
     port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
@@ -361,15 +361,15 @@ async def run_uptime_server():
 
 
 # ==========================================
-# MAIN EXECUTOR (মূল রানার)
+# MAIN EXECUTOR (সম্পূর্ণ ফিক্সড রানার)
 # ==========================================
 async def main():
     if BotConfig.TELEGRAM_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
         logger.critical("Set your Telegram token correctly!")
         return
 
-    # ১. ইউপটাইম ওয়েব সার্ভার চালু করা
-    await run_uptime_server()
+    # ১. ইউপটাইম ওয়েব সার্ভার ব্যাকগ্রাউন্ড টাস্ক হিসেবে চালু করা (রেন্ডার যেন অফ না হয়)
+    asyncio.create_task(run_uptime_server())
 
     # ২. টেলিগ্রাম বট রেডি করা
     application = ApplicationBuilder().token(BotConfig.TELEGRAM_TOKEN).build()
@@ -377,16 +377,9 @@ async def main():
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     
-    # ৩. বট ইনিশিয়েট করা
-    logger.info("Starting Telegram Bot Core Engine...")
-    async with application:
-        await application.initialize()
-        await application.start()
-        await application.updater.start_polling(drop_pending_updates=True)
-        
-        # বট ও সার্ভার একসাথে ব্যাকগ্রাউন্ডে চলতে থাকবে অনন্তকাল
-        while True:
-            await asyncio.sleep(3600)
+    # ৩. প্রফেশনাল রান পোলিং (যা ইমেজের এররটি ফিক্স করবে)
+    logger.info("Starting Telegram Bot Core Engine using run_polling...")
+    await application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == '__main__':
@@ -394,4 +387,4 @@ if __name__ == '__main__':
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
         logger.info("Bot Stopped Cleanly.")
-                                            
+        
