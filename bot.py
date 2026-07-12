@@ -6,19 +6,7 @@ import asyncio
 import logging
 from typing import Dict, List, Tuple, Optional
 
-# ==========================================
-# PYTHON 3.14 CRASH PROTECTION PATCH
-# ==========================================
-# লাইব্রেরি ইম্পোর্ট করার আগেই রেন্ডারের পাইথন ৩.১৪ এর বাগটি ফিক্স করার ট্রিক
-try:
-    import telegram.ext._updater
-    # নতুন পাইথনে slots মিসিং থাকলে তা ডাইনামিকালি ইনজেক্ট করা হচ্ছে
-    if not hasattr(telegram.ext._updater.Updater, '_Updater__polling_cleanup_cb'):
-        setattr(telegram.ext._updater.Updater, '_Updater__polling_cleanup_cb', None)
-except Exception:
-    pass
-
-# Telegram Libraries
+# Telegram Core Libraries
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 from telegram.error import TelegramError
@@ -34,8 +22,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
     handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler('telegram_vector_translator.log', encoding='utf-8')
+        logging.StreamHandler(sys.stdout)
     ]
 )
 logger = logging.getLogger('TelegramPawnTranslator')
@@ -254,22 +241,19 @@ engine = PremiumTranslationEngine(BotConfig())
 processor = PawnFileProcessor(engine)
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    welcome_text = (
-        "🤖 *Welcome to Professional Pawn (.pwn) AI Translator!*\n\n"
-        "Send me your `.pwn` file as a document to begin safe AI translation."
-    )
+    welcome_text = "🤖 *Pawn AI Translator is ready!* Send me your `.pwn` file to start."
     await update.message.reply_text(welcome_text, parse_mode="Markdown")
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     document = update.message.document
     
     if not document.file_name.endswith('.pwn'):
-        await update.message.reply_text("❌ Error: I only accept files ending with `.pwn` Extension.")
+        await update.message.reply_text("❌ Error: Use `.pwn` extension files only.")
         return
 
     input_filename = f"user_{update.effective_chat.id}_{document.file_name}"
     output_filename = f"translated_{document.file_name}"
-    status_msg = await update.message.reply_text("📥 *File received! Connecting to Unlimited AI Core...*", parse_mode="Markdown")
+    status_msg = await update.message.reply_text("📥 *File received! Starting high-speed processing...*", parse_mode="Markdown")
 
     try:
         telegram_file = await context.bot.get_file(document.file_id)
@@ -289,11 +273,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             progress_bar = '█' * filled + '░' * (bar_length - filled)
 
             status_text = (
-                f"⚡ *AI Thinking & Translating...*\n\n"
+                f"⚡ *AI Working at Full Capacity...*\n\n"
                 f"`[{progress_bar}] {percentage:.1f}%`\n"
-                f"🔹 *Processed:* `{current} / {total}` Lines\n"
-                f"🔹 *AI Speed:* `{int(lines_per_sec)} lines/sec`\n"
-                f"🔹 *Memory Cache:* `{len(engine.cache)} items`\n"
+                f"🔹 *Progress:* `{current} / {total}` Lines\n"
+                f"🔹 *Speed:* `{int(lines_per_sec)} lines/sec`\n"
                 f"🔹 *Time:* `{elapsed_str} passed | {eta_str} left`"
             )
             try:
@@ -304,20 +287,20 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         success = await processor.process_file(input_filename, output_filename, telegram_status_callback)
 
         if success:
-            await status_msg.edit_text("✅ *Translation Completed! Uploading file...*", parse_mode="Markdown")
+            await status_msg.edit_text("✅ *Translation Complete! Uploading file...*", parse_mode="Markdown")
             with open(output_filename, 'rb') as f:
                 await update.message.reply_document(
                     document=f,
                     filename=output_filename,
-                    caption="🎯 *Mission Successful!* Your script is 100% compile-ready.",
+                    caption="🎯 *Done!* 100% compile-ready script.",
                     parse_mode="Markdown"
                 )
         else:
-            raise Exception("File structure parsing failed.")
+            raise Exception("Parsing system failed.")
 
     except Exception as e:
         logger.error(f"Error handling document: {e}")
-        await update.message.reply_text(f"❌ *Critical Failure:* `{str(e)}`", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ *Failure:* `{str(e)}`", parse_mode="Markdown")
     
     finally:
         if os.path.exists(input_filename): os.remove(input_filename)
@@ -328,37 +311,66 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # RENDER WEB SERVER HOOK
 # ==========================================
 async def handle_health(request):
-    return web.Response(text="Pawn Translator Engine is Online!")
+    return web.Response(text="Pawn Engine Active")
 
 async def run_uptime_server():
     app = web.Application()
     app.router.add_get('/', handle_health)
     runner = web.AppRunner(app)
     await runner.setup()
-    
     port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
 
 
 # ==========================================
-# MAIN EXECUTOR
+# CUSTOM ENGINE LOOP (BYPASSING UPDATER CLASS CRASH)
 # ==========================================
 async def main():
     if BotConfig.TELEGRAM_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
         logger.critical("Set your Telegram token correctly!")
         return
 
-    # ওয়েব সার্ভার ব্যাকগ্রাউন্ড টাস্কে রান করা
+    # ১. ওয়েব সার্ভার ব্যাকগ্রাউন্ডে চালু করা
     asyncio.create_task(run_uptime_server())
 
-    # টেলিগ্রাম পোলিং ইঞ্জিন চালু করা (run_polling ব্যবহার করে যা ৩.১৪ এর বাগ এড়ায়)
+    # ২. অ্যাপ্লিকেশন বিল্ড করা
     application = ApplicationBuilder().token(BotConfig.TELEGRAM_TOKEN).build()
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     
-    logger.info("Starting Telegram Bot Core Engine...")
-    await application.run_polling(drop_pending_updates=True)
+    # ৩. ম্যানুয়াল কোর বুটস্ট্র্যাপ (এখানেই আসল ম্যাজিক, কোনো Updater অবজেক্ট তৈরিই হবে না)
+    await application.initialize()
+    await application.start()
+    
+    logger.info("🔥 Telegram Core Bypass Active. Python 3.14 Crash Defeated!")
+    
+    offset = 0
+    # ড্রপ পেন্ডিং আপডেটস সিমুলেশন
+    try:
+        updates = await application.bot.get_updates(offset=-1, timeout=1)
+        if updates:
+            offset = updates[-1].update_id + 1
+    except Exception:
+        pass
+
+    # ৪. কাস্টম রিকোয়েস্ট লুপ (অসীম লুপ যা ডিরেক্ট টেলিগ্রাম এপিআই হিট করবে)
+    try:
+        while True:
+            try:
+                updates = await application.bot.get_updates(offset=offset, timeout=5, read_timeout=10)
+                for update in updates:
+                    await application.process_update(update)
+                    offset = update.update_id + 1
+            except Exception as e:
+                if "timeout" not in str(e).lower():
+                    logger.warning(f"Network polling tick: {e}")
+            await asyncio.sleep(0.2)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        await application.stop()
+        await application.shutdown()
 
 
 if __name__ == '__main__':
