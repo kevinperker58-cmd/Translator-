@@ -1,4 +1,5 @@
-google-generativeai
-python-dotenv
 pyTelegramBotAPI
-pydantic
+google-generativeai
+flask
+gunicorn
+cryptography
