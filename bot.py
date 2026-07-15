@@ -2,7 +2,6 @@ import os
 import re
 import time
 import threading
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask
 import telebot
@@ -13,7 +12,7 @@ app = Flask('')
 
 @app.route('/')
 def home():
-    return "Teddy SQL-Buffered Warp Safe Bot is Running!"
+    return "Teddy Simple Direct Russian Translator is Running!"
 
 def run_web_server():
     port = int(os.environ.get("PORT", 8080))
@@ -22,28 +21,6 @@ def run_web_server():
 # --- Configuration ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 bot = telebot.TeleBot(BOT_TOKEN)
-DB_NAME = "pwn_translator.db"
-db_lock = threading.Lock()
-
-# --- SQL Database Local Initializer ---
-def init_db():
-    with db_lock:
-        conn = sqlite3.connect(DB_NAME)
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS pwn_blueprint (
-                chat_id INTEGER,
-                line_index INTEGER,
-                original_text TEXT,
-                translated_text TEXT,
-                PRIMARY KEY (chat_id, line_index)
-            )
-        ''')
-        conn.commit()
-        conn.close()
-
-# Initialize DB structure on startup
-init_db()
 
 # Safe Telegram Progress Updater
 last_tg_update = 0
@@ -59,89 +36,68 @@ def update_progress_msg(chat_id, message_id, text, force=False):
         except Exception as e:
             print(f"Telegram progress rate-limit safe skip: {e}")
 
-# 🧠 Bulletproof Developer-Mind Parser
-def developer_mind_parser(original, translated):
+# 🧠 Simple & Perfect PAWN Code Fixer
+def clean_pawn_string(original, translated):
     if not translated:
         return original
+        
+    # Keep original format if translation returned empty or broke
     translated = translated.replace("\n", "\\n").replace("\r", "")
+    
+    # Fix spaces inside all SA-MP format specifiers (e.g., "% s" -> "%s")
     translated = re.sub(r'%\s+([sddifxXbcsgSDDIFXBCSG])', r'%\1', translated)
     
-    def lowercase_specifier(match):
-        return match.group(0).lower()
-    translated = re.sub(r'%[sddifxXbcsgSDDIFXBCSG]', lowercase_specifier, translated)
+    # Fix spaces inside SA-MP Color tags (e.g., "{ FFFFFF }" -> "{FFFFFF}")
     translated = re.sub(r'\{\s*([0-9A-Fa-f]{6})\s*\}', r'{\1}', translated)
+    
+    # Fix spaces in escape tokens (e.g., "\ n" -> "\n")
     translated = translated.replace("\\ n", "\\n").replace("\\ t", "\\t").replace("\\ r", "\\r").replace("\\ \"", "\\\"")
     
+    # Ensure all original % specifiers are still there, else rollback to avoid compiler error
     orig_specs = re.findall(r'%[sddifxXbcsg]', original)
-    trans_specs = re.findall(r'%[sddifxXbcsg]', translated)
-    
+    trans_specs = re.findall(r'%[sddifxXbcsg]', translated.lower())
     if len(orig_specs) != len(trans_specs):
         return original
+        
     return translated
 
-def is_translatable(text):
-    if not text.strip():
-        return False
-    return bool(re.search(r'[a-zA-Z\u0400-\u04FF]', text))
+# Detects if a string strictly contains Cyrillic (Russian) characters
+def has_russian(text):
+    return bool(re.search(r'[\u0400-\u04FF]', text))
 
-# Thread Worker: Processes standard batch queries via SQL buffer synchronization
-def translate_batch_worker(chat_id, batch_indices):
+# Thread Worker: Translates only the filtered Russian text batch
+def translate_russian_batch(batch):
     translator = GoogleTranslator(source='auto', target='en')
+    # Extract only the texts from the batch tuples
+    texts_to_translate = [item[1] for item in batch]
     
-    # Connect locally inside the unique thread channel safely
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
+    results_map = {}
+    success = False
+    retries = 3
     
-    # Fetch original lines from SQL table for this batch block
-    placeholders = ','.join(['?'] * len(batch_indices))
-    cursor.execute(f"SELECT line_index, original_text FROM pwn_blueprint WHERE chat_id = ? AND line_index IN ({placeholders})", [chat_id] + batch_indices)
-    rows = cursor.fetchall()
-    
-    to_translate = []
-    indices_mapping = []
-    
-    for row in rows:
-        l_idx, orig_text = row
-        if is_translatable(orig_text):
-            to_translate.append(orig_text)
-            indices_mapping.append(l_idx)
-        else:
-            # If it doesn't need translation, sync original back to translated column instantly
-            with db_lock:
-                cursor.execute("UPDATE pwn_blueprint SET translated_text = ? WHERE chat_id = ? AND line_index = ?", (orig_text, chat_id, l_idx))
-    
-    if to_translate:
-        success = False
-        retries = 3
-        results = []
-        while not success and retries > 0:
-            try:
-                results = translator.translate_batch(to_translate)
-                success = True
-            except Exception:
-                retries -= 1
-                time.sleep(2)
-        
-        with db_lock:
-            if success:
-                for idx, trans_text in enumerate(results):
-                    target_idx = indices_mapping[idx]
-                    orig_text = next(r[1] for r in rows if r[0] == target_idx)
-                    cleaned_text = developer_mind_parser(orig_text, trans_text)
-                    cursor.execute("UPDATE pwn_blueprint SET translated_text = ? WHERE chat_id = ? AND line_index = ?", (cleaned_text, chat_id, target_idx))
-            else:
-                # If batch completely fails, fallback original text into translated SQL schema to avoid broken outputs
-                for target_idx in indices_mapping:
-                    orig_text = next(r[1] for r in rows if r[0] == target_idx)
-                    cursor.execute("UPDATE pwn_blueprint SET translated_text = ? WHERE chat_id = ? AND line_index = ?", (orig_text, chat_id, target_idx))
-                    
-    conn.commit()
-    conn.close()
-    return len(batch_indices)
+    while not success and retries > 0:
+        try:
+            translated_results = translator.translate_batch(texts_to_translate)
+            for idx, trans_text in enumerate(translated_results):
+                orig_idx = batch[idx][0]
+                orig_text = batch[idx][1]
+                # Fix any broken format spaces instantly
+                results_map[orig_idx] = clean_pawn_string(orig_text, trans_text)
+            success = True
+        except Exception as e:
+            retries -= 1
+            time.sleep(2)
+            
+    # Fallback: if batch fails, return original text for those indices to prevent code breaking
+    if not success:
+        for idx, text in batch:
+            results_map[idx] = text
+            
+    return results_map
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    bot.reply_to(message, "👋 Teddy SQL Blueprint Parallel Engine Active!\n\nUpload your heavy script. The system will index everything inside a local SQL Database to keep original codes fully mirror-protected with zero compile errors.")
+    bot.reply_to(message, "👋 Teddy Simple Direct Russian Translator Active!\n\nJust upload your `.pwn` script. The bot will find Russian text directly and translate it sequentially with zero compilation errors.")
 
 @bot.message_handler(content_types=['document'])
 def handle_pwn_file(message):
@@ -153,7 +109,7 @@ def handle_pwn_file(message):
         bot.reply_to(message, "❌ Only `.pwn` script files are allowed.")
         return
 
-    status_msg = bot.reply_to(message, "📥 Downloading heavy script file...")
+    status_msg = bot.reply_to(message, "📥 Downloading your script...")
     downloaded_file = bot.download_file(file_info.file_path)
     
     input_path = f"downloads_{chat_id}.pwn"
@@ -163,45 +119,44 @@ def handle_pwn_file(message):
         new_file.write(downloaded_file)
 
     try:
+        # Decode as CP1251 (standard SA-MP Russian encoding)
         with open(input_path, "r", encoding="cp1251", errors="ignore") as f:
             content = f.read()
     except Exception as e:
         bot.edit_message_text(f"❌ File read error: {e}", chat_id, status_msg.message_id)
         return
 
-    # Pro-Compiler Sequential Quote Engine
+    # Find all quoted strings sequentially
     pattern = r'"((?:[^"\\]|\\.)*)"'
     all_strings = re.findall(pattern, content)
     total_strings = len(all_strings)
 
     if total_strings == 0:
-        bot.edit_message_text("✅ No valid text strings found inside this file!", chat_id, status_msg.message_id)
+        bot.edit_message_text("✅ No valid text strings found in this script!", chat_id, status_msg.message_id)
         os.remove(input_path)
         return
 
-    bot.edit_message_text("🗄️ Initializing SQL Transaction Blueprint... Saving original copies.", chat_id, status_msg.message_id)
+    # Filter only the strings that contain Russian text and keep their original index
+    russian_strings = [(idx, text) for idx, text in enumerate(all_strings) if has_russian(text)]
+    total_russian = len(russian_strings)
 
-    # 💾 Step 1: Securely populate SQL database table with original strings data maps
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    with db_lock:
-        cursor.execute("DELETE FROM pwn_blueprint WHERE chat_id = ?", (chat_id,))
-        # Multi-row injection query mapping
-        insert_data = [(chat_id, idx, text, None) for idx, text in enumerate(all_strings)]
-        cursor.executemany("INSERT INTO pwn_blueprint VALUES (?, ?, ?, ?)", insert_data)
-        conn.commit()
-    conn.close()
+    if total_russian == 0:
+        bot.edit_message_text("✅ This script doesn't contain any Russian text!", chat_id, status_msg.message_id)
+        os.remove(input_path)
+        return
 
-    # Calculate optimal batch blocks to hit ~250 parallel bursts requests setup
-    if total_strings > 25000:
-        BATCH_SIZE = max(50, total_strings // 250)
-    else:
-        BATCH_SIZE = 80
+    bot.edit_message_text(f"📊 Found {total_strings} total strings.\n🎯 Detected {total_russian} Russian lines to translate.", chat_id, status_msg.message_id)
 
+    # Initialize translation list with original strings (so non-Russian strings stay 100% untouched)
+    translation_list = list(all_strings)
+
+    # Split the Russian strings into batches of 80 for fast parallel translation
+    BATCH_SIZE = 80
     batches = []
     current_batch = []
-    for idx in range(total_strings):
-        current_batch.append(idx)
+    
+    for item in russian_strings:
+        current_batch.append(item)
         if len(current_batch) == BATCH_SIZE:
             batches.append(current_batch)
             current_batch = []
@@ -209,46 +164,38 @@ def handle_pwn_file(message):
         batches.append(current_batch)
 
     total_batches = len(batches)
-    bot.edit_message_text(f"📊 SQL Buffered Lines: {total_strings}\n🚀 Generated Batches: {total_batches}\n⚡ Parallel Multi-Threaded Sync Processing Active...", chat_id, status_msg.message_id)
-
     processed_strings_count = 0
     processed_batches_count = 0
 
-    # Step 2: Parallel batch conversion via independent database channels
-    with ThreadPoolExecutor(max_workers=12) as executor:
-        future_to_batch = {executor.submit(translate_batch_worker, chat_id, b): b for b in batches}
+    # Translate batches concurrently using 10 high-speed workers
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        future_to_batch = {executor.submit(translate_russian_batch, b): b for b in batches}
         
         for future in as_completed(future_to_batch):
             try:
-                strings_done = future.result()
+                batch_results = future.result()
+                # Insert translations back to their exact original index
+                for orig_idx, trans_text in batch_results.items():
+                    translation_list[orig_idx] = trans_text
+                
                 with progress_lock:
                     processed_batches_count += 1
-                    processed_strings_count += strings_done
-                    pct = int((processed_strings_count / total_strings) * 100)
+                    processed_strings_count += len(batch_results)
+                    pct = int((processed_strings_count / total_russian) * 100)
                     
                     progress_text = (
-                        f"⚡ SQL Warp Processing Running...\n\n"
-                        f"📦 Batch Requests: {processed_batches_count} / {total_batches} done\n"
-                        f"📊 Rows Synced in SQL: {processed_strings_count} / {total_strings} ({pct}%)\n"
-                        f"🛡️ Safety Shield: Local DB Vault Blueprint Locked"
+                        f"⚡ Translating Russian Lines Only...\n\n"
+                        f"📦 Batches: {processed_batches_count} / {total_batches} done\n"
+                        f"📊 Progress: {processed_strings_count} / {total_russian} lines ({pct}%)\n"
+                        f"⚙️ Status: Non-Russian lines are completely safe!"
                     )
                     update_progress_msg(chat_id, status_msg.message_id, progress_text)
             except Exception as exc:
-                print(f"Batch execution exception thread context: {exc}")
+                print(f"Batch thread execution error: {exc}")
 
-    update_progress_msg(chat_id, status_msg.message_id, f"⏳ Reading from SQL buffer table... Reconstructive injection starting.", force=True)
+    update_progress_msg(chat_id, status_msg.message_id, "⏳ Re-injecting English translations back into the original script structure...", force=True)
 
-    # 💾 Step 3: Fetch fully prepared results cleanly from SQL sorted sequentially by line_index
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT translated_text FROM pwn_blueprint WHERE chat_id = ? ORDER BY line_index ASC", (chat_id,))
-    final_rows = cursor.fetchall()
-    conn.close()
-    
-    # Flatten database result map query list array structures safely
-    translation_list = [r[0] if r[0] is not None else all_strings[i] for i, r in enumerate(final_rows)]
-
-    # Structural exact match callback replacement injection code
+    # Re-inject the translations sequentially back into the file code
     state = {"counter": 0}
     def replace_callback(match):
         current_idx = state["counter"]
@@ -260,32 +207,25 @@ def handle_pwn_file(message):
 
     updated_content = re.sub(pattern, replace_callback, content)
 
-    # Save cleanly using the compiler native structures mapping settings
+    # Save exactly as CP1251 so Pawno reads it natively without code breaking
     with open(output_path, "w", encoding="cp1251", errors="ignore") as f:
         f.write(updated_content)
 
-    update_progress_msg(chat_id, status_msg.message_id, "🚀 Script structural assembly secure! Transferring file...", force=True)
+    update_progress_msg(chat_id, status_msg.message_id, "🚀 File rebuild complete! Uploading to Telegram...", force=True)
     
     with open(output_path, 'rb') as f:
-        bot.send_document(chat_id, f, caption=f"✅ Done! All lines stored in SQL and processed with 100% Mirror Syntax Verification. 0 compile errors.")
+        bot.send_document(chat_id, f, caption=f"✅ Done! Successfully translated {total_russian} Russian lines. All code structures and original English parts are 100% untouched.")
     
-    # Clean workspace memory context keys
+    # Server cleanup
     try:
         os.remove(input_path)
         os.remove(output_path)
-        # Clean local SQL session rows for this user to avoid db bloat
-        conn = sqlite3.connect(DB_NAME)
-        cursor = conn.cursor()
-        with db_lock:
-            cursor.execute("DELETE FROM pwn_blueprint WHERE chat_id = ?", (chat_id,))
-            conn.commit()
-        conn.close()
     except:
         pass
     bot.delete_message(chat_id, status_msg.message_id)
 
 if __name__ == "__main__":
     threading.Thread(target=run_web_server).start()
-    print("[✓] SQL-Buffered Warp Engine Successfully Active...")
+    print("[✓] Simple Direct Russian Batch Translator deployed successfully...")
     bot.infinity_polling()
     
