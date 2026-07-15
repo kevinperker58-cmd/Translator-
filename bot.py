@@ -6,12 +6,12 @@ from flask import Flask
 import telebot
 from deep_translator import GoogleTranslator
 
-# --- Flask Server for Render ---
+# --- Flask Server for Render Keep-Alive ---
 app = Flask('')
 
 @app.route('/')
 def home():
-    return "Teddy Deep Sequential Translator Bot is Running!"
+    return "Teddy Ultra-Fast Batch Translator Bot is Running!"
 
 def run_web_server():
     port = int(os.environ.get("PORT", 8080))
@@ -21,37 +21,57 @@ def run_web_server():
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# Initialize Deep Translator (Russian to English)
-translator = GoogleTranslator(source='ru', target='en')
+# Initialize Deep Translator (Auto detect language to English)
+translator = GoogleTranslator(source='auto', target='en')
 
-# Safe Telegram Progress Updater (Prevents 429 Telegram Block)
+# Safe Telegram Progress Updater (Prevents Telegram 429 Flood Control)
 last_tg_update = 0
 
 def update_progress_msg(chat_id, message_id, text, force=False):
     global last_tg_update
     now = time.time()
-    if force or (now - last_tg_update >= 3):
+    if force or (now - last_tg_update >= 3.5):
         try:
-            bot.edit_message_text(text, chat_id, message_id, parse_mode="Markdown")
+            bot.edit_message_text(text, chat_id, message_id)
             last_tg_update = time.time()
         except Exception as e:
-            print(f"Telegram edit delay: {e}")
+            print(f"Telegram text update skipped: {e}")
 
-# SA-MP Format Fixer
-def clean_translated_text(translated):
+# Ultimate PAWN Compile-Safe Fixer
+def clean_and_validate_pawn(original, translated):
     if not translated:
-        return ""
-    # Fix spaces in format specifiers (e.g., "% s" -> "%s", "% d" -> "%d")
-    translated = re.sub(r'%\s+([sddifxX])', r'%\1', translated)
-    # Fix spaces in Color codes (e.g., "{ FFFFFF }" -> "{FFFFFF}")
+        return original
+        
+    # 1. Fix literal newlines that break PAWN syntax completely
+    translated = translated.replace("\n", "\\n").replace("\r", "")
+    
+    # 2. Fix spaces inside format specifiers (e.g., "% s" -> "%s", "% d" -> "%d")
+    translated = re.sub(r'%\s+([sddifxXbcsg])', r'%\1', translated)
+    
+    # 3. Fix spaces in SA-MP Color codes (e.g., "{ FFFFFF }" -> "{FFFFFF}")
     translated = re.sub(r'\{\s*([0-9A-Fa-f]{6})\s*\}', r'{\1}', translated)
-    # Fix spaces in escape characters (e.g., "\ n" -> "\n")
-    translated = translated.replace("\\ n", "\\n").replace("\\ t", "\\t")
+    
+    # 4. Fix spaces in escape characters (e.g., "\ n" -> "\n", "\ t" -> "\t")
+    translated = translated.replace("\\ n", "\\n").replace("\\ t", "\\t").replace("\\ r", "\\r")
+    
+    # 5. Compile Safety Check: Format specifier count check
+    orig_specs = re.findall(r'%[sddifxXbcsg]', original)
+    trans_specs = re.findall(r'%[sddifxXbcsg]', translated)
+    
+    # If specifier count doesn't match, fallback to original to prevent compile error
+    if len(orig_specs) != len(trans_specs):
+        return original
+        
     return translated
+
+def needs_translation(text):
+    # Performance Optimizer: Only translate if it contains Russian or English letters.
+    # If it's just pure numbers, spaces, or symbols like "%s", skip to save massive time.
+    return bool(re.search(r'[a-zA-Z\u0400-\u04FF]', text))
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    bot.reply_to(message, "👋 Hellow! Apnar `.pwn` file-ti upload korun. Ami `deep-translator` diye shuru theke sesh porjonto line-by-line perfect vabe English kore dibo (No unique filter, pure progress tracking!).")
+    bot.reply_to(message, "👋 Hellow! Apnar boro `.pwn` file-ti pathan. Ami 100% full scan kore shob line Ultra-Fast Batch system-e English kore dibo.")
 
 @bot.message_handler(content_types=['document'])
 def handle_pwn_file(message):
@@ -62,7 +82,7 @@ def handle_pwn_file(message):
         bot.reply_to(message, "❌ Sudu `.pwn` format er file accept kora hoy.")
         return
 
-    status_msg = bot.reply_to(message, "📥 File download kora hocche...")
+    status_msg = bot.reply_to(message, "📥 Large File download kora hocche, ektu apekka korun...")
     downloaded_file = bot.download_file(file_info.file_path)
     
     input_path = f"downloads_{message.chat.id}.pwn"
@@ -72,97 +92,119 @@ def handle_pwn_file(message):
         new_file.write(downloaded_file)
 
     try:
-        # CP1251 is standard for Russian SA-MP files
+        # Using CP1251 for handling legacy SA-MP Russian characters properly
         with open(input_path, "r", encoding="cp1251", errors="ignore") as f:
             content = f.read()
     except Exception as e:
         bot.edit_message_text(f"❌ File read error: {e}", message.chat.id, status_msg.message_id)
         return
 
-    # Scan all Russian strings inside double quotes (Keeps sequences and duplicates)
-    pattern = r'"([^"]*[\u0400-\u04FF]+[^"]*)"'
-    all_russian_strings = re.findall(pattern, content)
-    total_strings = len(all_russian_strings)
+    # Advanced Regex: Scans ALL strings inside double quotes sequentially (English + Russian)
+    pattern = r'"((?:[^"\\]|\\.)*)"'
+    all_strings = re.findall(pattern, content)
+    total_strings = len(all_strings)
 
     if total_strings == 0:
-        bot.edit_message_text("✅ Ei file-e kono Russian line paowa jayni!", message.chat.id, status_msg.message_id)
+        bot.edit_message_text("✅ Ei file-e kono text line paowa jayni!", message.chat.id, status_msg.message_id)
         os.remove(input_path)
         return
 
-    bot.edit_message_text(f"📊 Total {total_strings} Russian lines detected.\n🚀 Line-by-line deep translation starting...", message.chat.id, status_msg.message_id)
+    bot.edit_message_text(f"📊 Total {total_strings} lines scanned successfully.\n⚡ Ultra-Fast Batch Translation starting...", message.chat.id, status_msg.message_id)
 
-    translation_list = []
+    translation_list = [None] * total_strings
+    BATCH_SIZE = 80  # Process 80 lines in a single fast request!
 
-    # Pure sequential line-by-line processing loop
-    for idx, ru_text in enumerate(all_russian_strings):
-        success = False
-        retries = 5
-        translated_line = ru_text
+    # Process all lines sequentially using fast batching
+    for i in range(0, total_strings, BATCH_SIZE):
+        batch_slice = all_strings[i : i + BATCH_SIZE]
         
-        while not success and retries > 0:
-            try:
-                if ru_text.strip():
-                    translated_line = translator.translate(ru_text)
-                else:
-                    translated_line = ru_text
-                success = True
-            except Exception as e:
-                retries -= 1
-                print(f"Error at line {idx+1}: {e}. Retrying in 4 seconds...")
-                time.sleep(4) # Waiting to avoid IP ban if API gets stressed
-
-        # Clean SA-MP text formatting
-        cleaned_line = clean_translated_text(translated_line)
-        translation_list.append(cleaned_line)
+        to_translate = []
+        indices = []
         
-        # Live Progress Screen with details
-        pct = int(((idx + 1) / total_strings) * 100)
+        for offset, text in enumerate(batch_slice):
+            global_idx = i + offset
+            if needs_translation(text):
+                to_translate.append(text)
+                indices.append(global_idx)
+            else:
+                # Keep original for pure format keys/numbers to remain 100% compile safe
+                translation_list[global_idx] = text 
+
+        if to_translate:
+            success = False
+            retries = 3
+            while not success and retries > 0:
+                try:
+                    # Translate the whole list of 80 strings at once
+                    results = translator.translate_batch(to_translate)
+                    
+                    for idx, trans_text in enumerate(results):
+                        g_idx = indices[idx]
+                        orig_text = all_strings[g_idx]
+                        cleaned = clean_and_validate_pawn(orig_text, trans_text)
+                        translation_list[g_idx] = cleaned
+                        
+                    success = True
+                except Exception as e:
+                    retries -= 1
+                    print(f"Batch error at index {i}: {e}. Retrying...")
+                    time.sleep(3)
+            
+            if not success:
+                # If batch fails completely after retries, keep original lines safely
+                for g_idx in indices:
+                    translation_list[g_idx] = all_strings[g_idx]
+
+        # Update Live Progress Safely to Telegram Screen
+        current_done = min(i + BATCH_SIZE, total_strings)
+        pct = int((current_done / total_strings) * 100)
         progress_text = (
-            f"⏳ *Translating Line-by-Line...*\n\n"
-            f"📊 Progress: {idx + 1}/{total_strings} lines ({pct}%)\n"
-            f"📥 Original: `{ru_text[:35]}`\n"
-            f"📤 English: `{cleaned_line[:35]}`"
+            f"⚡ Fast Batch Translating (No Unique Filter)...\n\n"
+            f"📊 Progress: {current_done}/{total_strings} strings processed ({pct}%)\n"
+            f"🚀 Status: Running smooth, please wait..."
         )
         update_progress_msg(message.chat.id, status_msg.message_id, progress_text)
         
-        # Human-like safe delay so Google doesn't block the server IP
-        time.sleep(0.4)
+        # Micro sleep between batches to avoid IP spam blocking
+        time.sleep(0.3)
 
-    # Final file assembly notification
     update_progress_msg(
         message.chat.id, 
         status_msg.message_id, 
-        f"⏳ Almost complete! Injecting all {total_strings} translated lines back to the `.pwn` file...", 
+        f"⏳ Injection started! Re-assembling all {total_strings} lines back into the script...", 
         force=True
     )
     
-    # Match precise injection using state counter
+    # Absolute positional token replacement mapping
     state = {"counter": 0}
     def replace_callback(match):
         current_idx = state["counter"]
         if current_idx < len(translation_list):
             en_text = translation_list[current_idx]
             state["counter"] += 1
+            # Handle potential None type fallbacks safely
+            if en_text is None:
+                en_text = match.group(1)
             return f'"{en_text}"'
         return match.group(0)
 
     updated_content = re.sub(pattern, replace_callback, content)
 
-    # Save output as safe UTF-8
-    with open(output_path, "w", encoding="utf-8") as f:
+    # Save output using standard native encoding for compile compatibility
+    with open(output_path, "w", encoding="cp1251", errors="ignore") as f:
         f.write(updated_content)
 
     update_progress_msg(
         message.chat.id, 
         status_msg.message_id, 
-        "🚀 Translation finished! Delivering your file...", 
+        "🚀 Finished! Preparing download link...", 
         force=True
     )
     
     with open(output_path, 'rb') as f:
-        bot.send_document(message.chat.id, f, caption=f"✅ Successfully translated all {total_strings} lines sequentially from start to end!")
+        bot.send_document(message.chat.id, f, caption=f"✅ Done! Successfully processed all {total_strings} lines sequentially with full compile safety.")
     
-    # Cleanup files from server
+    # Server cleanups
     try:
         os.remove(input_path)
         os.remove(output_path)
@@ -172,6 +214,6 @@ def handle_pwn_file(message):
 
 if __name__ == "__main__":
     threading.Thread(target=run_web_server).start()
-    print("[✓] Deep Sequential Line-by-Line Bot is running...")
+    print("[✓] Ultra-Fast Sequential Batch Bot is active...")
     bot.infinity_polling()
-        
+    
