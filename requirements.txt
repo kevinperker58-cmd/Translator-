@@ -1,3 +1,2 @@
-pyTelegramBotAPI
-flask
-deep-translator
+python-telegram-bot==20.7
+deep-translator==1.11.4
