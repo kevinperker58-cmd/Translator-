@@ -1,231 +1,162 @@
 import os
 import re
-import time
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask
-import telebot
+import logging
+import tempfile
+from pathlib import Path
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from deep_translator import GoogleTranslator
 
-# --- Flask Server for Render Keep-Alive ---
-app = Flask('')
+# লগিং
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-@app.route('/')
-def home():
-    return "Teddy Simple Direct Russian Translator is Running!"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN environment variable not set.")
 
-def run_web_server():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+# অনুবাদক (রুশ -> ইংরেজি)
+translator = GoogleTranslator(source='ru', target='en')
 
-# --- Configuration ---
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-bot = telebot.TeleBot(BOT_TOKEN)
-
-# Safe Telegram Progress Updater
-last_tg_update = 0
-progress_lock = threading.Lock()
-
-def update_progress_msg(chat_id, message_id, text, force=False):
-    global last_tg_update
-    now = time.time()
-    if force or (now - last_tg_update >= 4.0):
-        try:
-            bot.edit_message_text(text, chat_id, message_id)
-            last_tg_update = time.time()
-        except Exception as e:
-            print(f"Telegram progress rate-limit safe skip: {e}")
-
-# 🧠 Simple & Perfect PAWN Code Fixer
-def clean_pawn_string(original, translated):
-    if not translated:
-        return original
-        
-    # Keep original format if translation returned empty or broke
-    translated = translated.replace("\n", "\\n").replace("\r", "")
+def translate_text(text: str) -> str:
+    """সরল টেক্সট অনুবাদ (ফরম্যাট স্পেসিফায়ার সংরক্ষণ সহ)"""
+    # ফরম্যাট স্পেসিফায়ার (যেমন %s, %d, %f, %02d) অস্থায়ী প্লেসহোল্ডার দিয়ে বদল
+    specifiers = re.findall(r'%[0-9]*[a-zA-Z]', text)
+    for i, spec in enumerate(specifiers):
+        text = text.replace(spec, f"__SPEC_{i}__", 1)
     
-    # Fix spaces inside all SA-MP format specifiers (e.g., "% s" -> "%s")
-    translated = re.sub(r'%\s+([sddifxXbcsgSDDIFXBCSG])', r'%\1', translated)
+    try:
+        translated = translator.translate(text)
+    except Exception as e:
+        logger.error(f"Translation error: {e}")
+        translated = text  # ব্যর্থ হলে মূল রাখা
     
-    # Fix spaces inside SA-MP Color tags (e.g., "{ FFFFFF }" -> "{FFFFFF}")
-    translated = re.sub(r'\{\s*([0-9A-Fa-f]{6})\s*\}', r'{\1}', translated)
+    # প্লেসহোল্ডার পুনরুদ্ধার
+    for i, spec in enumerate(specifiers):
+        translated = translated.replace(f"__SPEC_{i}__", spec)
     
-    # Fix spaces in escape tokens (e.g., "\ n" -> "\n")
-    translated = translated.replace("\\ n", "\\n").replace("\\ t", "\\t").replace("\\ r", "\\r").replace("\\ \"", "\\\"")
-    
-    # Ensure all original % specifiers are still there, else rollback to avoid compiler error
-    orig_specs = re.findall(r'%[sddifxXbcsg]', original)
-    trans_specs = re.findall(r'%[sddifxXbcsg]', translated.lower())
-    if len(orig_specs) != len(trans_specs):
-        return original
-        
     return translated
 
-# Detects if a string strictly contains Cyrillic (Russian) characters
-def has_russian(text):
-    return bool(re.search(r'[\u0400-\u04FF]', text))
-
-# Thread Worker: Translates only the filtered Russian text batch
-def translate_russian_batch(batch):
-    translator = GoogleTranslator(source='auto', target='en')
-    # Extract only the texts from the batch tuples
-    texts_to_translate = [item[1] for item in batch]
+def translate_line(line: str) -> str:
+    """একটি লাইন প্রক্রিয়া করে: কমেন্ট ও স্ট্রিং অনুবাদ, বাকি কোড অপরিবর্তিত"""
+    # ১. মাল্টি-লাইন কমেন্টের অংশ (/* ... */) – সরল পদ্ধতিতে সম্পূর্ণ লাইন অনুবাদ
+    # কিন্তু লাইন ভেঙে কাজ করলে ভালো, তাই আমরা এখানে পুরো লাইন স্ক্যান করবো
     
-    results_map = {}
-    success = False
-    retries = 3
+    # ২. স্ট্রিং লিটারেল খোঁজা ("..." বা '...')
+    # আমরা রেজেক্স দিয়ে সব স্ট্রিং বের করব এবং শুধু ভেতরের টেক্সট অনুবাদ করব
+    def replace_string(match):
+        full = match.group(0)
+        quote = full[0]  # " বা '
+        inner = full[1:-1]
+        # এস্কেপ সিকোয়েন্স রক্ষা (সরল পদ্ধতি)
+        translated_inner = translate_text(inner)
+        return f'{quote}{translated_inner}{quote}'
     
-    while not success and retries > 0:
-        try:
-            translated_results = translator.translate_batch(texts_to_translate)
-            for idx, trans_text in enumerate(translated_results):
-                orig_idx = batch[idx][0]
-                orig_text = batch[idx][1]
-                # Fix any broken format spaces instantly
-                results_map[orig_idx] = clean_pawn_string(orig_text, trans_text)
-            success = True
-        except Exception as e:
-            retries -= 1
-            time.sleep(2)
-            
-    # Fallback: if batch fails, return original text for those indices to prevent code breaking
-    if not success:
-        for idx, text in batch:
-            results_map[idx] = text
-            
-    return results_map
-
-@bot.message_handler(commands=['start', 'help'])
-def send_welcome(message):
-    bot.reply_to(message, "👋 Teddy Simple Direct Russian Translator Active!\n\nJust upload your `.pwn` script. The bot will find Russian text directly and translate it sequentially with zero compilation errors.")
-
-@bot.message_handler(content_types=['document'])
-def handle_pwn_file(message):
-    chat_id = message.chat.id
-    file_info = bot.get_file(message.document.file_id)
-    file_name = message.document.file_name
-
-    if not file_name.endswith('.pwn'):
-        bot.reply_to(message, "❌ Only `.pwn` script files are allowed.")
-        return
-
-    status_msg = bot.reply_to(message, "📥 Downloading your script...")
-    downloaded_file = bot.download_file(file_info.file_path)
+    # ডাবল কোটের স্ট্রিং
+    pattern = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+    line = re.sub(pattern, replace_string, line)
     
-    input_path = f"downloads_{chat_id}.pwn"
-    output_path = f"translated_{chat_id}.pwn"
+    # সিঙ্গেল কোটের স্ট্রিং (যদি থাকে)
+    pattern_single = r"'[^'\\]*(?:\\.[^'\\]*)*'"
+    line = re.sub(pattern_single, replace_string, line)
     
-    with open(input_path, 'wb') as new_file:
-        new_file.write(downloaded_file)
-
-    try:
-        # Decode as CP1251 (standard SA-MP Russian encoding)
-        with open(input_path, "r", encoding="cp1251", errors="ignore") as f:
-            content = f.read()
-    except Exception as e:
-        bot.edit_message_text(f"❌ File read error: {e}", chat_id, status_msg.message_id)
-        return
-
-    # Find all quoted strings sequentially
-    pattern = r'"((?:[^"\\]|\\.)*)"'
-    all_strings = re.findall(pattern, content)
-    total_strings = len(all_strings)
-
-    if total_strings == 0:
-        bot.edit_message_text("✅ No valid text strings found in this script!", chat_id, status_msg.message_id)
-        os.remove(input_path)
-        return
-
-    # Filter only the strings that contain Russian text and keep their original index
-    russian_strings = [(idx, text) for idx, text in enumerate(all_strings) if has_russian(text)]
-    total_russian = len(russian_strings)
-
-    if total_russian == 0:
-        bot.edit_message_text("✅ This script doesn't contain any Russian text!", chat_id, status_msg.message_id)
-        os.remove(input_path)
-        return
-
-    bot.edit_message_text(f"📊 Found {total_strings} total strings.\n🎯 Detected {total_russian} Russian lines to translate.", chat_id, status_msg.message_id)
-
-    # Initialize translation list with original strings (so non-Russian strings stay 100% untouched)
-    translation_list = list(all_strings)
-
-    # Split the Russian strings into batches of 80 for fast parallel translation
-    BATCH_SIZE = 80
-    batches = []
-    current_batch = []
+    # ৩. কমেন্ট (//) – লাইনের শেষ পর্যন্ত
+    comment_pos = line.find('//')
+    if comment_pos != -1:
+        before = line[:comment_pos]
+        comment = line[comment_pos+2:].strip()
+        if comment:
+            translated_comment = translate_text(comment)
+            line = f"{before}// {translated_comment}"
+        else:
+            line = before + "//"
     
-    for item in russian_strings:
-        current_batch.append(item)
-        if len(current_batch) == BATCH_SIZE:
-            batches.append(current_batch)
-            current_batch = []
-    if current_batch:
-        batches.append(current_batch)
+    # ৪. মাল্টি-লাইন কমেন্টের অংশ (/* ... */) – পুরো লাইন যদি কমেন্ট হয় তাহলে অনুবাদ
+    # কিন্তু লাইনে কোড এবং কমেন্ট মিশ্রিত থাকতে পারে, তাই আমরা শুধু /*...*/ এর ভেতর অনুবাদ করব
+    def replace_multiline(match):
+        inner = match.group(1)
+        translated_inner = translate_text(inner)
+        return f"/*{translated_inner}*/"
+    
+    line = re.sub(r'/\*(.*?)\*/', replace_multiline, line)
+    
+    return line
 
-    total_batches = len(batches)
-    processed_strings_count = 0
-    processed_batches_count = 0
-
-    # Translate batches concurrently using 10 high-speed workers
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        future_to_batch = {executor.submit(translate_russian_batch, b): b for b in batches}
+def translate_pwn_file(content: str) -> str:
+    """পুরো ফাইল লাইন বাই লাইন অনুবাদ"""
+    lines = content.splitlines()
+    translated_lines = []
+    in_multiline_comment = False
+    
+    for line in lines:
+        # যদি মাল্টি-লাইন কমেন্ট চলছে (লাইনে /* আছে কিন্তু */ নেই)
+        if '/*' in line and '*/' not in line:
+            in_multiline_comment = True
+            # পুরো লাইন অনুবাদ (কারণ এটি সম্পূর্ণ কমেন্ট)
+            translated_lines.append(translate_line(line))
+            continue
+        if in_multiline_comment:
+            if '*/' in line:
+                in_multiline_comment = False
+            translated_lines.append(translate_line(line))
+            continue
         
-        for future in as_completed(future_to_batch):
-            try:
-                batch_results = future.result()
-                # Insert translations back to their exact original index
-                for orig_idx, trans_text in batch_results.items():
-                    translation_list[orig_idx] = trans_text
-                
-                with progress_lock:
-                    processed_batches_count += 1
-                    processed_strings_count += len(batch_results)
-                    pct = int((processed_strings_count / total_russian) * 100)
-                    
-                    progress_text = (
-                        f"⚡ Translating Russian Lines Only...\n\n"
-                        f"📦 Batches: {processed_batches_count} / {total_batches} done\n"
-                        f"📊 Progress: {processed_strings_count} / {total_russian} lines ({pct}%)\n"
-                        f"⚙️ Status: Non-Russian lines are completely safe!"
-                    )
-                    update_progress_msg(chat_id, status_msg.message_id, progress_text)
-            except Exception as exc:
-                print(f"Batch thread execution error: {exc}")
-
-    update_progress_msg(chat_id, status_msg.message_id, "⏳ Re-injecting English translations back into the original script structure...", force=True)
-
-    # Re-inject the translations sequentially back into the file code
-    state = {"counter": 0}
-    def replace_callback(match):
-        current_idx = state["counter"]
-        if current_idx < len(translation_list):
-            en_text = translation_list[current_idx]
-            state["counter"] += 1
-            return f'"{en_text}"'
-        return match.group(0)
-
-    updated_content = re.sub(pattern, replace_callback, content)
-
-    # Save exactly as CP1251 so Pawno reads it natively without code breaking
-    with open(output_path, "w", encoding="cp1251", errors="ignore") as f:
-        f.write(updated_content)
-
-    update_progress_msg(chat_id, status_msg.message_id, "🚀 File rebuild complete! Uploading to Telegram...", force=True)
+        # সাধারণ লাইন
+        translated_lines.append(translate_line(line))
     
-    with open(output_path, 'rb') as f:
-        bot.send_document(chat_id, f, caption=f"✅ Done! Successfully translated {total_russian} Russian lines. All code structures and original English parts are 100% untouched.")
+    return "\n".join(translated_lines)
+
+# ==================== টেলিগ্রাম হ্যান্ডলার ====================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🤖 **রুশ → ইংরেজি PWN ট্রান্সলেটর (লাইন বাই লাইন)**\n\n"
+        "আমাকে একটি `.pwn` ফাইল পাঠান। আমি ফাইলের সব কমেন্ট ও স্ট্রিং লিটারেল ইংরেজিতে অনুবাদ করবো।\n"
+        "কোডের লজিক, ভ্যারিয়েবল, ফাংশন অপরিবর্তিত থাকবে।"
+    )
+
+async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    document = update.message.document
+    if not document.file_name.endswith('.pwn'):
+        await update.message.reply_text("❌ শুধু `.pwn` ফাইল গ্রহণ করা হয়।")
+        return
     
-    # Server cleanup
-    try:
-        os.remove(input_path)
-        os.remove(output_path)
-    except:
-        pass
-    bot.delete_message(chat_id, status_msg.message_id)
+    file = await context.bot.get_file(document.file_id)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        file_path = Path(tmpdir) / document.file_name
+        await file.download_to_drive(file_path)
+        
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            original = f.read()
+        
+        await update.message.reply_text("⏳ ফাইল অনুবাদ করা হচ্ছে...")
+        translated = translate_pwn_file(original)
+        
+        out_path = Path(tmpdir) / f"translated_{document.file_name}"
+        with open(out_path, 'w', encoding='utf-8') as f:
+            f.write(translated)
+        
+        await update.message.reply_document(
+            document=open(out_path, 'rb'),
+            filename=f"translated_{document.file_name}",
+            caption="✅ অনুবাদ সম্পন্ন! নিচের ফাইলটি ডাউনলোড করুন।"
+        )
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📖 **ব্যবহারবিধি**\n"
+        "1. বটকে `.pwn` ফাইল পাঠান।\n"
+        "2. বট স্বয়ংক্রিয়ভাবে সব রুশ কমেন্ট ও স্ট্রিং ইংরেজিতে অনুবাদ করবে।\n"
+        "3. অনুবাদ করা ফাইলটি ডাউনলোড করুন এবং ব্যবহার করুন।"
+    )
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+    
+    app.run_polling()
 
 if __name__ == "__main__":
-    threading.Thread(target=run_web_server).start()
-    print("[✓] Simple Direct Russian Batch Translator deployed successfully...")
-    bot.infinity_polling()
-    
+    main()
