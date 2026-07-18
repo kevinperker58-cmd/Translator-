@@ -1,227 +1,110 @@
 import os
-import re
-import logging
-import tempfile
-import time
-import threading
-from pathlib import Path
-from flask import Flask, render_template_string
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from deep_translator import GoogleTranslator
+import json
+import urllib.parse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, PlainTextResponse
+from pyrogram import Client, filters
+from pyrogram.types import Message
+from contextlib import asynccontextmanager
 
-# ==================== কনফিগারেশন ====================
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN environment variable not set.")
+# Get credentials from Environment Variables
+API_ID = int(os.environ.get('API_ID', '0'))
+API_HASH = os.environ.get('API_HASH', '')
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '')
+YOUR_DOMAIN = os.environ.get('YOUR_DOMAIN', 'https://livestate.onrender.com')
 
-PORT = int(os.getenv("PORT", 10000))  # Render-এ পোর্ট 10000 ব্যবহার করে
+# 200 MB Limit
+MAX_FILE_SIZE = 200 * 1024 * 1024 
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Local Cache Directory inside Render server
+CACHE_DIR = "cdn_cache"
+os.makedirs(CACHE_DIR, exist_ok=True)
 
-# ==================== অনুবাদ ফাংশন ====================
-translator = GoogleTranslator(source='ru', target='en')
+bot = Client("livestate_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
-def translate_text(text: str) -> str:
-    if not text or len(text.strip()) == 0:
-        return text
-    
-    specifiers = re.findall(r'%[0-9]*[a-zA-Z]', text)
-    for i, spec in enumerate(specifiers):
-        text = text.replace(spec, f"__SPEC_{i}__", 1)
-    
-    try:
-        translated = translator.translate(text)
-    except Exception as e:
-        logger.error(f"Translation error: {e}")
-        translated = text
-    
-    for i, spec in enumerate(specifiers):
-        translated = translated.replace(f"__SPEC_{i}__", spec)
-    
-    return translated
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await bot.start()
+    yield
+    await bot.stop()
 
-def translate_line(line: str, line_num: int, progress_callback=None) -> tuple:
-    original_line = line
-    translated_parts = []
-    
-    def replace_multiline(match):
-        inner = match.group(1)
-        translated_inner = translate_text(inner)
-        translated_parts.append(f"/*{translated_inner}*/")
-        return f"/*{translated_inner}*/"
-    
-    line = re.sub(r'/\*(.*?)\*/', replace_multiline, line)
-    
-    def replace_string(match):
-        full = match.group(0)
-        quote = full[0]
-        inner = full[1:-1]
-        translated_inner = translate_text(inner)
-        translated_parts.append(f"{quote}{translated_inner}{quote}")
-        return f"{quote}{translated_inner}{quote}"
-    
-    pattern = r'"[^"\\]*(?:\\.[^"\\]*)*"'
-    line = re.sub(pattern, replace_string, line)
-    
-    pattern_single = r"'[^'\\]*(?:\\.[^'\\]*)*'"
-    line = re.sub(pattern_single, replace_string, line)
-    
-    comment_pos = line.find('//')
-    if comment_pos != -1:
-        before = line[:comment_pos]
-        comment = line[comment_pos+2:].strip()
-        if comment:
-            translated_comment = translate_text(comment)
-            translated_parts.append(f"// {translated_comment}")
-            line = f"{before}// {translated_comment}"
-        else:
-            line = before + "//"
-    
-    if not translated_parts:
-        translated_parts = ["(কোন টেক্সট অনুবাদ হয়নি)"]
-    
-    if progress_callback:
-        progress_callback(line_num, original_line, translated_parts)
-    
-    return line, translated_parts
+app = FastAPI(lifespan=lifespan)
 
-def translate_pwn_file(content: str, progress_callback=None) -> str:
-    lines = content.splitlines()
-    translated_lines = []
-    in_multiline_comment = False
-    total_lines = len(lines)
-    
-    for idx, line in enumerate(lines):
-        line_num = idx + 1
-        
-        if '/*' in line and '*/' not in line:
-            in_multiline_comment = True
-            translated, _ = translate_line(line, line_num, progress_callback)
-            translated_lines.append(translated)
-            continue
-        if in_multiline_comment:
-            if '*/' in line:
-                in_multiline_comment = False
-            translated, _ = translate_line(line, line_num, progress_callback)
-            translated_lines.append(translated)
-            continue
-        
-        translated, _ = translate_line(line, line_num, progress_callback)
-        translated_lines.append(translated)
-    
-    return "\n".join(translated_lines)
+# Home route for Uptime Monitor
+@app.get("/", response_class=PlainTextResponse)
+async def home():
+    return "LiveState CDN Server is running perfectly!"
 
-# ==================== Flask ওয়েব সার্ভার ====================
-app = Flask(__name__)
+# Bot File Handler
+@bot.on_message(filters.document | filters.video | filters.audio | filters.photo)
+async def handle_incoming_files(client, message: Message):
+    file_name = "file"
+    file_size = 0
 
-@app.route('/')
-def index():
-    return "Bot is running! Use Telegram to translate .pwn files.", 200
+    if message.document:
+        file_name = message.document.file_name
+        file_size = message.document.file_size
+    elif message.video:
+        file_name = "video.mp4"
+        file_size = message.video.file_size
+    elif message.audio:
+        file_name = message.audio.file_name or "audio.mp3"
+        file_size = message.audio.file_size
+    elif message.photo:
+        file_name = "image.jpg"
+        file_size = message.photo.file_size
 
-@app.route('/health')
-def health():
-    return "OK", 200
-
-def run_flask():
-    app.run(host='0.0.0.0', port=PORT, debug=False)
-
-# ==================== টেলিগ্রাম হ্যান্ডলার ====================
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🤖 **রুশ → ইংরেজি PWN ট্রান্সলেটর (লাইভ প্রোগ্রেস)**\n\n"
-        "আমাকে একটি `.pwn` ফাইল পাঠান। আমি ফাইলের সব কমেন্ট ও স্ট্রিং লিটারেল ইংরেজিতে অনুবাদ করবো।\n"
-        "অনুবাদের সময় প্রতি লাইনের প্রোগ্রেস দেখাবে।\n\n"
-        "কোডের লজিক, ভ্যারিয়েবল, ফাংশন অপরিবর্তিত থাকবে।"
-    )
-
-async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    document = update.message.document
-    if not document.file_name.endswith('.pwn'):
-        await update.message.reply_text("❌ শুধু `.pwn` ফাইল গ্রহণ করা হয়।")
+    if file_size > MAX_FILE_SIZE:
+        await message.reply_text("❌ **File too large!** Please send a file under 200 MB.")
         return
-    
-    progress_msg = await update.message.reply_text("⏳ ফাইল অনুবাদ করা হচ্ছে...")
-    
-    file = await context.bot.get_file(document.file_id)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        file_path = Path(tmpdir) / document.file_name
-        await file.download_to_drive(file_path)
-        
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            original = f.read()
-        
-        total_lines = len(original.splitlines())
-        last_update_time = time.time()
-        
-        def progress_callback(line_num, original_line, translated_parts):
-            nonlocal last_update_time
-            current_time = time.time()
-            if current_time - last_update_time > 2 or line_num % 10 == 0:
-                parts_text = "\n".join([f"   → {p[:50]}..." for p in translated_parts[:3]])
-                if len(translated_parts) > 3:
-                    parts_text += f"\n   → ... এবং আরও {len(translated_parts)-3}টি"
-                
-                progress_text = (
-                    f"📊 **অনুবাদ প্রোগ্রেস:** {line_num}/{total_lines} লাইন\n"
-                    f"🔹 **লাইন {line_num}:**\n"
-                    f"   আসল: `{original_line[:60]}...`\n"
-                    f"   অনুবাদ:\n{parts_text}"
-                )
-                
-                try:
-                    context.bot.edit_message_text(
-                        progress_text[:4000],
-                        chat_id=update.effective_chat.id,
-                        message_id=progress_msg.message_id,
-                        parse_mode="Markdown"
-                    )
-                except Exception as e:
-                    logger.warning(f"Progress update failed: {e}")
-                
-                last_update_time = current_time
-        
-        translated_content = translate_pwn_file(original, progress_callback)
-        
-        await progress_msg.edit_text(
-            f"✅ **অনুবাদ সম্পন্ন!** মোট {total_lines} লাইন প্রক্রিয়া করা হয়েছে।\n"
-            f"ফাইলটি ডাউনলোড করুন।"
-        )
-        
-        out_path = Path(tmpdir) / f"translated_{document.file_name}"
-        with open(out_path, 'w', encoding='utf-8') as f:
-            f.write(translated_content)
-        
-        await update.message.reply_document(
-            document=open(out_path, 'rb'),
-            filename=f"translated_{document.file_name}",
-            caption="✅ অনুবাদ সম্পন্ন! নিচের ফাইলটি ডাউনলোড করুন।"
-        )
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "📖 **ব্যবহারবিধি**\n"
-        "1. বটকে `.pwn` ফাইল পাঠান।\n"
-        "2. বট স্বয়ংক্রিয়ভাবে সব রুশ কমেন্ট ও স্ট্রিং ইংরেজিতে অনুবাদ করবে।\n"
-        "3. অনুবাদের সময় লাইভ প্রোগ্রেস দেখাবে।\n"
-        "4. অনুবাদ করা ফাইলটি ডাউনলোড করুন এবং ব্যবহার করুন।"
+    encoded_name = urllib.parse.quote(file_name)
+    
+    # URL pointing to our local CDN endpoint
+    direct_link = f"{YOUR_DOMAIN}/cdn/{message.chat.id}/{message.id}/{encoded_name}"
+    
+    caption = (
+        f"✅ **CDN Link Generated Successfully!**\n\n"
+        f"🔗 **Link:** `{direct_link}`\n\n"
+        f"⚡ *Info: This link uses high-speed local caching. The first request caches the file on our server for instant future responses.*"
     )
+    await message.reply_text(caption, disable_web_page_preview=True, parse_mode='Markdown')
 
-# ==================== মেইন ফাংশন ====================
-def main():
-    # ফ্লাস্ক থ্রেড চালু
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
+# 🚀 HIGH-SPEED CDN ENDPOINT
+@app.get("/cdn/{chat_id}/{message_id}/{file_name}")
+async def serve_cdn_file(chat_id: int, message_id: int, file_name: str):
+    # Unique local path for the file based on Telegram Message ID
+    cache_path = os.path.join(CACHE_DIR, f"{message_id}_{file_name}")
     
-    # টেলিগ্রাম বট চালু
-    app_bot = Application.builder().token(BOT_TOKEN).build()
-    app_bot.add_handler(CommandHandler("start", start))
-    app_bot.add_handler(CommandHandler("help", help_command))
-    app_bot.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+    # 🌟 CACHE HIT: If file already exists locally, serve it instantly! (Super Fast)
+    if os.path.exists(cache_path):
+        if file_name.lower().endswith('.json'):
+            return FileResponse(cache_path, media_type="application/json", filename=file_name, content_disposition_type="inline")
+        return FileResponse(cache_path, media_type="application/octet-stream", filename=file_name, content_disposition_type="attachment")
     
-    # পোলিং শুরু (নন-ব্লকিং না, তবে ফ্লাস্ক থ্রেডে চলে)
-    app_bot.run_polling()
+    # 📁 CACHE MISS: If not locally available, pull from Telegram, cache it, then serve
+    try:
+        message = await bot.get_messages(chat_id, message_id)
+        if not message or not message.media:
+            raise HTTPException(status_code=404, detail="File not found on Telegram.")
 
-if __name__ == "__main__":
-    main()
+        file_size = 0
+        if message.document: file_size = message.document.file_size
+        elif message.video: file_size = message.video.file_size
+        elif message.audio: file_size = message.audio.file_size
+        elif message.photo: file_size = message.photo.file_size
+
+        if file_size > MAX_FILE_SIZE:
+            raise HTTPException(status_code=400, detail="File exceeds 200 MB.")
+
+        # Download from Telegram and save to Render's SSD storage
+        await bot.download_media(message, file_name=cache_path)
+        
+        # Serve the newly cached file
+        if file_name.lower().endswith('.json'):
+            return FileResponse(cache_path, media_type="application/json", filename=file_name, content_disposition_type="inline")
+        return FileResponse(cache_path, media_type="application/octet-stream", filename=file_name, content_disposition_type="attachment")
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+        
