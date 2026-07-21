@@ -1,4 +1,2 @@
-fastapi
-uvicorn
-pyTelegramBotAPI
-requests
+python-telegram-bot==20.7
+deep-translator==1.11.4
