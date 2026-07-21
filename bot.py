@@ -6,6 +6,8 @@ from telegram import Update, Document
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from deep_translator import GoogleTranslator
 import asyncio
+from flask import Flask
+import threading
 
 # Enable logging
 logging.basicConfig(
@@ -18,6 +20,17 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ.get('BOT_TOKEN')
 if not BOT_TOKEN:
     raise ValueError("No BOT_TOKEN found in environment variables")
+
+# Flask app for Render web service
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "🤖 PAWN Translator Bot is running!"
+
+@app.route('/health')
+def health():
+    return "OK", 200
 
 class PawnTranslator:
     def __init__(self):
@@ -258,8 +271,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Type /help for more information."
     )
 
-def main():
-    """Start the bot."""
+def run_bot():
+    """Run the Telegram bot"""
     # Create application
     application = Application.builder().token(BOT_TOKEN).build()
     
@@ -274,5 +287,17 @@ def main():
     print("📤 Send .pwn files for translation")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
+def run_flask():
+    """Run Flask web server"""
+    port = int(os.environ.get('PORT', 5000))
+    print(f"🌐 Web server running on port {port}")
+    app.run(host='0.0.0.0', port=port)
+
 if __name__ == '__main__':
-    main()
+    # Run Flask in a separate thread
+    flask_thread = threading.Thread(target=run_flask)
+    flask_thread.daemon = True
+    flask_thread.start()
+    
+    # Run the bot in the main thread
+    run_bot()
